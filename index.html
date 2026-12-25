@@ -5068,6 +5068,8 @@ let streetLampPoolsGroup = null, matLampPool = null, matLampHalo = null;
 const buildingGroups = {};
 const buildingHitBoxes = [];
 const collisionBoxes = [];
+const fpColliders = [];
+const fpWalkableDecks = [];
 const rongmaoFlags = [];
 const animatedEgrets = [];
 const animatedClouds = [];
@@ -11101,6 +11103,7 @@ function buildTerrain() {
     const lakeBridge = prepMesh(new THREE.Mesh(getBoxGeo(blen + 1.6, 0.42, 2.2), matWarmStone), true, false);
     lakeBridge.position.set((bx1 + bx2) / 2, LAKE_WATER_Y + 0.32, (bz1 + bz2) / 2);
     lakeBridge.rotation.y = Math.atan2(-bdz, bdx);
+    lakeBridge.userData.isWalkableBridge = true;
     lakeGroup.add(lakeBridge);
     // 桥墩深扎湖底防浮空
     [0.25, 0.5, 0.75].forEach(t => {
@@ -11118,6 +11121,7 @@ function buildTerrain() {
       const seg = prepMesh(new THREE.Mesh(getBoxGeo(dlen + 0.5, 1.9, 1.4), matWarmStone), false, false);
       seg.position.set((x1 + x2) / 2, LAKE_WATER_Y - 0.72, (z1 + z2) / 2);
       seg.rotation.y = Math.atan2(-ddz, ddx);
+      seg.userData.isWalkableBridge = true;
       lakeGroup.add(seg);
     }
     // 亲水观景白亭/码头（东岸中部）
@@ -11380,6 +11384,7 @@ function buildTerrain() {
       const bridgeG = new THREE.Group();
       bridgeG.position.set(bmx, LOTUS_WATER_Y, bmz);
       bridgeG.rotation.y = brot;
+      bridgeG.userData.isWalkableBridge = true;
       const matDeck = new THREE.MeshStandardMaterial({ color: 0x8B5A2B, roughness: 0.78 });
       const matRedRail = new THREE.MeshStandardMaterial({ color: 0xB91C1C, roughness: 0.55 });
       const matStoneAbut = new THREE.MeshStandardMaterial({ color: 0xD6D0C4, roughness: 0.85 });
@@ -22257,50 +22262,248 @@ function flyTo(camPosArr, targetArr) {
   orbit.desiredSpherical.phi = THREE.MathUtils.clamp(orbit.desiredSpherical.phi, orbit.minPhi, orbit.maxPhi);
 }
 
-function fpBlocked(x, z, pad = 1.35) {
-  for (let i = 0; i < collisionBoxes.length; i++) {
-    const b = collisionBoxes[i];
-    if (x > b.minX - pad && x < b.maxX + pad && z > b.minZ - pad && z < b.maxZ + pad) return true;
+function _extractMeshOBB2D(obj, tmpVec) {
+  if (!obj.geometry) return null;
+  if (!obj.geometry.boundingBox) obj.geometry.computeBoundingBox();
+  const lbb = obj.geometry.boundingBox;
+  if (!lbb) return null;
+  const lx = lbb.max.x - lbb.min.x;
+  const lz = lbb.max.z - lbb.min.z;
+  const m = obj.matrixWorld;
+  const e = m.elements;
+  const sx = Math.hypot(e[0], e[1], e[2]);
+  const sy = Math.hypot(e[4], e[5], e[6]);
+  const sz = Math.hypot(e[8], e[9], e[10]);
+  let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9, minZ = 1e9, maxZ = -1e9;
+  for (let ix = 0; ix < 2; ix++) {
+    for (let iy = 0; iy < 2; iy++) {
+      for (let iz = 0; iz < 2; iz++) {
+        tmpVec.set(ix ? lbb.max.x : lbb.min.x, iy ? lbb.max.y : lbb.min.y, iz ? lbb.max.z : lbb.min.z).applyMatrix4(m);
+        if (tmpVec.x < minX) minX = tmpVec.x; if (tmpVec.x > maxX) maxX = tmpVec.x;
+        if (tmpVec.y < minY) minY = tmpVec.y; if (tmpVec.y > maxY) maxY = tmpVec.y;
+        if (tmpVec.z < minZ) minZ = tmpVec.z; if (tmpVec.z > maxZ) maxZ = tmpVec.z;
+      }
+    }
   }
-  if (typeof LAKE_POLY !== 'undefined' && pointInPoly2D(x, z, LAKE_POLY)) return true;
-  if (typeof LOTUS_POND_POLY !== 'undefined' && pointInPoly2D(x, z, LOTUS_POND_POLY)) return true;
+  const cx = (minX + maxX) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
+  const upDot = Math.abs(e[5] / (sy || 1));
+  let hx, hz, ux, uz;
+  if (upDot > 0.85 && sx > 1e-5 && sz > 1e-5) {
+    hx = lx * sx * 0.5;
+    hz = lz * sz * 0.5;
+    const lenX = Math.hypot(e[0], e[2]) || 1;
+    ux = e[0] / lenX;
+    uz = e[2] / lenX;
+  } else {
+    hx = (maxX - minX) * 0.5;
+    hz = (maxZ - minZ) * 0.5;
+    ux = 1; uz = 0;
+  }
+  return { cx, cz, hx, hz, ux, uz, minX, maxX, minY, maxY, minZ, maxZ };
+}
+
+function buildFPColliders() {
+  fpColliders.length = 0;
+  fpWalkableDecks.length = 0;
+  const tmpVec = new THREE.Vector3();
+  const posVec = new THREE.Vector3();
+  scene.updateMatrixWorld(true);
+
+  // 1) 记录跨水桥面与亲水栈道，漫游时可正常上桥过湖
+  scene.traverse(obj => {
+    if (!obj.userData || !obj.userData.isWalkableBridge) return;
+    if (obj.isMesh && obj.geometry) {
+      const o = _extractMeshOBB2D(obj, tmpVec);
+      if (o) fpWalkableDecks.push({ ...o, deckY: o.maxY });
+    } else {
+      obj.traverse(ch => {
+        if (!ch.isMesh || !ch.geometry) return;
+        const o = _extractMeshOBB2D(ch, tmpVec);
+        if (o && (o.maxY - o.minY) < 0.6 && Math.max(o.hx, o.hz) > 0.4) {
+          fpWalkableDecks.push({ ...o, deckY: o.maxY });
+        }
+      });
+    }
+  });
+
+  // 2) 逐实构件提取紧致 2D OBB 碰撞体（过滤开敞绿地、地面铺装、地下基座、架空连廊/门洞顶梁与薄装饰面，彻底消除空气墙）
+  const SKIP_IDS = new Set(['egret-forest']);
+  const SKIP_GEOMS = new Set(['PlaneGeometry', 'RingGeometry', 'CircleGeometry', 'SphereGeometry', 'ConeGeometry', 'DodecahedronGeometry', 'IcosahedronGeometry']);
+  Object.entries(buildingGroups).forEach(([id, group]) => {
+    if (SKIP_IDS.has(id)) return;
+    group.updateMatrixWorld(true);
+    const groupBaseY = posVec.setFromMatrixPosition(group.matrixWorld).y;
+    group.traverse(obj => {
+      if (!obj.isMesh || !obj.visible || !obj.geometry) return;
+      if (obj.userData && (obj.userData.isPlinth || obj.userData.noCollide || obj.userData.isRoadNetwork || obj.userData.isWalkableBridge)) return;
+      const gType = obj.geometry.type || '';
+      if (SKIP_GEOMS.has(gType)) return;
+      const o = _extractMeshOBB2D(obj, tmpVec);
+      if (!o) return;
+      const groundY = getTerrainHeight(o.cx, o.cz);
+      let floorY = groundY;
+      let p = obj.parent;
+      while (p) {
+        if (p.userData && typeof p.userData.tierPadY === 'number') {
+          const pWorldY = posVec.setFromMatrixPosition(p.matrixWorld).y;
+          if (pWorldY > floorY) floorY = pWorldY;
+          break;
+        }
+        if (p === group) {
+          if (id === 'sun-yatsen-plaza' && groupBaseY > floorY) floorY = groupBaseY;
+          break;
+        }
+        p = p.parent;
+      }
+      const worldH = o.maxY - o.minY;
+      if (o.maxY <= floorY + 0.65) return;
+      if (o.minY >= groundY + 2.05) return;
+      if (worldH < 0.70) return;
+      const minSide = Math.min(o.hx, o.hz) * 2;
+      const maxSide = Math.max(o.hx, o.hz) * 2;
+      if (minSide < 0.14) return;
+      if (minSide < 0.35 && maxSide < 2.0) return;
+      fpColliders.push({ id, ...o });
+    });
+  });
+}
+
+function _pointInOBB2D(x, z, o, pad) {
+  if (x < o.minX - pad || x > o.maxX + pad || z < o.minZ - pad || z > o.maxZ + pad) return false;
+  const dx = x - o.cx, dz = z - o.cz;
+  const lx = dx * o.ux + dz * o.uz;
+  const lz = -dx * o.uz + dz * o.ux;
+  return Math.abs(lx) < o.hx + pad && Math.abs(lz) < o.hz + pad;
+}
+
+function getFPWalkableDeckY(x, z) {
+  let bestY = null;
+  for (let i = 0; i < fpWalkableDecks.length; i++) {
+    const d = fpWalkableDecks[i];
+    if (_pointInOBB2D(x, z, d, 0.35)) {
+      if (bestY === null || d.deckY > bestY) bestY = d.deckY;
+    }
+  }
+  return bestY;
+}
+
+function fpBlocked(x, z, pad = 0.42) {
+  if (fpColliders.length > 0) {
+    for (let i = 0; i < fpColliders.length; i++) {
+      if (_pointInOBB2D(x, z, fpColliders[i], pad)) return true;
+    }
+  } else {
+    for (let i = 0; i < collisionBoxes.length; i++) {
+      const b = collisionBoxes[i];
+      if (x > b.minX - pad && x < b.maxX + pad && z > b.minZ - pad && z < b.maxZ + pad) return true;
+    }
+  }
+  if (getFPWalkableDeckY(x, z) === null) {
+    if (typeof LAKE_POLY !== 'undefined' && pointInPoly2D(x, z, LAKE_POLY)) return true;
+    if (typeof LOTUS_POND_POLY !== 'undefined' && pointInPoly2D(x, z, LOTUS_POND_POLY)) return true;
+  }
   return false;
 }
 
+function resolveFPMove(fromX, fromZ, toX, toZ, pad = 0.42) {
+  if (!fpBlocked(toX, toZ, pad)) return [toX, toZ];
+  // 沿旋转建筑 OBB 外法线迭代推出，实现斜向贴墙顺滑滑动
+  let rx = toX, rz = toZ;
+  for (let iter = 0; iter < 3; iter++) {
+    let pushed = false;
+    for (let i = 0; i < fpColliders.length; i++) {
+      const o = fpColliders[i];
+      if (rx < o.minX - pad || rx > o.maxX + pad || rz < o.minZ - pad || rz > o.maxZ + pad) continue;
+      const dx = rx - o.cx, dz = rz - o.cz;
+      const lx = dx * o.ux + dz * o.uz;
+      const lz = -dx * o.uz + dz * o.ux;
+      const penX = (o.hx + pad) - Math.abs(lx);
+      const penZ = (o.hz + pad) - Math.abs(lz);
+      if (penX > 0 && penZ > 0) {
+        const eps = 0.004;
+        if (penX < penZ) {
+          const s = lx >= 0 ? 1 : -1;
+          rx += o.ux * (penX + eps) * s;
+          rz += o.uz * (penX + eps) * s;
+        } else {
+          const s = lz >= 0 ? 1 : -1;
+          rx += -o.uz * (penZ + eps) * s;
+          rz += o.ux * (penZ + eps) * s;
+        }
+        pushed = true;
+      }
+    }
+    if (!pushed) break;
+  }
+  if (!fpBlocked(rx, rz, pad)) {
+    // 限制推出距离避免角落瞬移
+    const stepLen = Math.hypot(toX - fromX, toZ - fromZ);
+    if (Math.hypot(rx - fromX, rz - fromZ) <= stepLen * 1.65 + 0.15) return [rx, rz];
+  }
+  // 退化为轴分离滑动（如贴近湖岸水体边界时）
+  let sx = fromX, sz = fromZ;
+  if (!fpBlocked(toX, sz, pad)) sx = toX;
+  if (!fpBlocked(sx, toZ, pad)) sz = toZ;
+  return [sx, sz];
+}
+
 function findSafeFPSpawn(cx, cz) {
-  const radii = [14, 18, 23, 29, 36, 44];
+  const radii = [6, 10, 14, 19, 25, 32, 40];
   const dirs = [[0, 1], [1, 0], [0, -1], [-1, 0], [0.7, 0.7], [-0.7, 0.7], [0.7, -0.7], [-0.7, -0.7]];
   for (let r = 0; r < radii.length; r++) {
     for (let d = 0; d < dirs.length; d++) {
       const tx = cx + dirs[d][0] * radii[r];
       const tz = cz + dirs[d][1] * radii[r];
-      if (!fpBlocked(tx, tz, 1.8)) return [tx, tz];
+      if (!fpBlocked(tx, tz, 0.75)) return [tx, tz];
     }
   }
   return [-37 * CAMPUS_SPREAD, 73 * CAMPUS_SPREAD];
 }
 
 function clampOrbitCameraOutOfBuildings(pos) {
-  const padXZ = 1.6, padY = 1.6;
-  for (let i = 0; i < collisionBoxes.length; i++) {
-    const b = collisionBoxes[i];
-    if (pos.x > b.minX - padXZ && pos.x < b.maxX + padXZ && pos.z > b.minZ - padXZ && pos.z < b.maxZ + padXZ) {
-      const g = buildingGroups[b.id];
+  const padXZ = 1.0, padY = 1.2;
+  const list = fpColliders.length > 0 ? fpColliders : collisionBoxes;
+  for (let i = 0; i < list.length; i++) {
+    const o = list[i];
+    if (pos.x <= o.minX - padXZ || pos.x >= o.maxX + padXZ || pos.z <= o.minZ - padXZ || pos.z >= o.maxZ + padXZ) continue;
+    if (o.ux !== undefined) {
+      const dx = pos.x - o.cx, dz = pos.z - o.cz;
+      const lx = dx * o.ux + dz * o.uz;
+      const lz = -dx * o.uz + dz * o.ux;
+      const penX = (o.hx + padXZ) - Math.abs(lx);
+      const penZ = (o.hz + padXZ) - Math.abs(lz);
+      if (penX > 0 && penZ > 0 && pos.y < o.maxY + padY) {
+        const dUp = (o.maxY + padY) - pos.y;
+        if (dUp <= penX && dUp <= penZ) {
+          pos.y = o.maxY + padY;
+        } else if (penX < penZ) {
+          const s = lx >= 0 ? 1 : -1;
+          pos.x += o.ux * penX * s;
+          pos.z += o.uz * penX * s;
+        } else {
+          const s = lz >= 0 ? 1 : -1;
+          pos.x += -o.uz * penZ * s;
+          pos.z += o.ux * penZ * s;
+        }
+      }
+    } else {
+      const g = buildingGroups[o.id];
       const topY = (g && g.userData && g.userData.meshCenter && g.userData.meshSize)
         ? (g.userData.meshCenter[1] + g.userData.meshSize[1] * 0.5 + padY)
         : (getTerrainHeight(pos.x, pos.z) + 18);
       if (pos.y < topY) {
-        const dLeft = Math.abs(pos.x - (b.minX - padXZ));
-        const dRight = Math.abs((b.maxX + padXZ) - pos.x);
-        const dBack = Math.abs(pos.z - (b.minZ - padXZ));
-        const dFront = Math.abs((b.maxZ + padXZ) - pos.z);
+        const dLeft = Math.abs(pos.x - (o.minX - padXZ));
+        const dRight = Math.abs((o.maxX + padXZ) - pos.x);
+        const dBack = Math.abs(pos.z - (o.minZ - padXZ));
+        const dFront = Math.abs((o.maxZ + padXZ) - pos.z);
         const dUp = topY - pos.y;
         const m = Math.min(dLeft, dRight, dBack, dFront, dUp);
         if (m === dUp) pos.y = topY;
-        else if (m === dLeft) pos.x = b.minX - padXZ;
-        else if (m === dRight) pos.x = b.maxX + padXZ;
-        else if (m === dBack) pos.z = b.minZ - padXZ;
-        else pos.z = b.maxZ + padXZ;
+        else if (m === dLeft) pos.x = o.minX - padXZ;
+        else if (m === dRight) pos.x = o.maxX + padXZ;
+        else if (m === dBack) pos.z = o.minZ - padXZ;
+        else pos.z = o.maxZ + padXZ;
       }
     }
   }
@@ -22309,20 +22512,26 @@ function clampOrbitCameraOutOfBuildings(pos) {
 function setFirstPersonMode(enable) {
   if (enable === state.fpMode) return;
   state.fpMode = enable;
+  camera.near = enable ? 0.25 : 1.2;
+  camera.updateProjectionMatrix();
   if (enable) {
     if (state.isTouring) stopTour();
     if (typeof v6State !== 'undefined' && v6State.storyActive) toggleDay1Story(false);
     const b = state.selectedId ? BLDG_MAP[state.selectedId] : null;
     if (b) {
       const [px, pz] = findSafeFPSpawn(b.pos[0], b.pos[2]);
-      fp.pos.set(px, getTerrainHeight(px, pz) + 2.35, pz);
+      const dY = getFPWalkableDeckY(px, pz);
+      const baseY = dY !== null ? Math.max(getTerrainHeight(px, pz), dY) : getTerrainHeight(px, pz);
+      fp.pos.set(px, baseY + 2.35, pz);
       fp.yaw = Math.atan2(px - b.pos[0], pz - b.pos[2]);
       fp.pitch = 0.05;
     } else {
-      const [px, pz] = fpBlocked(-37 * CAMPUS_SPREAD, 73 * CAMPUS_SPREAD, 1.5)
+      const [px, pz] = fpBlocked(-37 * CAMPUS_SPREAD, 73 * CAMPUS_SPREAD, 0.55)
         ? findSafeFPSpawn(-37 * CAMPUS_SPREAD, 73 * CAMPUS_SPREAD)
         : [-37 * CAMPUS_SPREAD, 73 * CAMPUS_SPREAD];
-      fp.pos.set(px, getTerrainHeight(px, pz) + 2.35, pz);
+      const dY = getFPWalkableDeckY(px, pz);
+      const baseY = dY !== null ? Math.max(getTerrainHeight(px, pz), dY) : getTerrainHeight(px, pz);
+      fp.pos.set(px, baseY + 2.35, pz);
       fp.yaw = -0.58; fp.pitch = 0.06;
     }
     showToast('已进入第一人称校园漫游 · WASD/方向键行走，Shift 加速');
@@ -25232,12 +25441,15 @@ function animate() {
     if (fp.keys.a) { dx -= cosY * move; dz += sinY * move; }
     if (fp.keys.d) { dx += cosY * move; dz -= sinY * move; }
     if (dx !== 0 || dz !== 0) {
-      const nx = THREE.MathUtils.clamp(fp.pos.x + dx, -140 * CAMPUS_SPREAD, 165 * CAMPUS_SPREAD);
-      const nz = THREE.MathUtils.clamp(fp.pos.z + dz, -230 * CAMPUS_SPREAD, 160 * CAMPUS_SPREAD);
-      if (!fpBlocked(nx, fp.pos.z)) fp.pos.x = nx;
-      if (!fpBlocked(fp.pos.x, nz)) fp.pos.z = nz;
+      const nx = THREE.MathUtils.clamp(fp.pos.x + dx, -160 * CAMPUS_SPREAD, 180 * CAMPUS_SPREAD);
+      const nz = THREE.MathUtils.clamp(fp.pos.z + dz, -250 * CAMPUS_SPREAD, 175 * CAMPUS_SPREAD);
+      const [rx, rz] = resolveFPMove(fp.pos.x, fp.pos.z, nx, nz);
+      fp.pos.x = rx;
+      fp.pos.z = rz;
     }
-    const targetFpY = getTerrainHeight(fp.pos.x, fp.pos.z) + 2.35;
+    const fpDeckY = getFPWalkableDeckY(fp.pos.x, fp.pos.z);
+    const fpGroundY = fpDeckY !== null ? Math.max(getTerrainHeight(fp.pos.x, fp.pos.z), fpDeckY) : getTerrainHeight(fp.pos.x, fp.pos.z);
+    const targetFpY = fpGroundY + 2.35;
     fp.pos.y += (targetFpY - fp.pos.y) * Math.min(1, dt * 12);
     camera.position.copy(fp.pos);
     camera.lookAt(
@@ -26677,6 +26889,7 @@ function initApp() {
   upgradeTexturedWindowsTo3D();
   buildSurroundingContext();
   flushInstances();
+  buildFPColliders();
   const mergeInfo = mergeStaticMeshes();
   buildGlowLights();
   initXiaobaiModule();
@@ -26728,7 +26941,7 @@ function initApp() {
     toggleMapModal, switchMapTab, startTour, stopTour, auditScene, getTerrainHeight, getElevationMetersAt, TERRACE_PADS, _terrainPlinthRecords, renderer, scene, camera, orbit, fp, sunLight, hemiLight, mergeInfo,
     toggleFreshmanModal, switchFreshmanTab, freshmanState, FRESHMAN_TASKS,
     toggleDay1Story, toggleSafetyModal, toggleZenMode, renderV6AuditDashboard, v6State,
-    toggleOrbitDragMode, toggleCmdPalette, orbitNav
+    toggleOrbitDragMode, toggleCmdPalette, orbitNav, fpColliders, fpWalkableDecks, fpBlocked, resolveFPMove
   };
 
   animate();
